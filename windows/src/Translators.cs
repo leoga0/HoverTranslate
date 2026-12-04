@@ -509,26 +509,51 @@ namespace HoverTranslate
                 if (_cache.TryGetValue(key, out hit)) return hit;
             }
 
-            TranslationResult last = null;
+            // 三个引擎同时发，谁先成功用谁。串行的话最坏要等 2.5 秒 × 3 = 7.5 秒，
+            // 用户盯着「翻译中…」会以为程序卡死——这正是「一直在取词中/翻译中」的主因。
+            var done = new System.Threading.ManualResetEvent(false);
+            TranslationResult ok = null;
+            var errors = new List<TranslationResult>();
+            int pending = _chain.Count;
+
             foreach (ITranslator t in _chain)
             {
-                try
+                ITranslator engine = t;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    TranslationResult r = t.Translate(text, from, to);
+                    TranslationResult r = null;
+                    try { r = engine.Translate(text, from, to); }
+                    catch (Exception ex) { r = new TranslationResult { Engine = engine.Name, Error = ex.Message }; }
+
                     if (r != null && r.Success)
                     {
-                        lock (_lock) { Remember(key, r); }
-                        return r;
+                        if (ok == null) ok = r;
+                        done.Set();
                     }
-                    last = r;
-                }
-                catch (Exception ex)
-                {
-                    last = new TranslationResult { Engine = t.Name, Error = ex.Message };
-                }
+                    else if (r != null)
+                    {
+                        lock (errors) { errors.Add(r); }
+                    }
+
+                    if (System.Threading.Interlocked.Decrement(ref pending) == 0) done.Set();
+                });
             }
 
-            return last ?? new TranslationResult { Error = "无可用翻译引擎" };
+            // 总预算 3 秒：最慢的引擎即使没回来，也不让用户继续干等
+            done.WaitOne(3000);
+
+            TranslationResult best = ok;
+            if (best != null)
+            {
+                lock (_lock) { Remember(key, best); }
+                return best;
+            }
+
+            lock (errors)
+            {
+                if (errors.Count > 0) return errors[0];
+            }
+            return new TranslationResult { Error = "翻译超时" };
         }
 
         /// <summary>
