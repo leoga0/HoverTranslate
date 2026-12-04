@@ -111,22 +111,17 @@ final class Translator {
         lock.unlock()
 
         var last = TranslationResult(error: "无可用翻译引擎")
-        if let r = tencent(trimmed, from: from, to: to), r.success {
-            remember(key, r)
-            return r
-        } else if let r = tencent(trimmed, from: from, to: to) {
+        // 每个引擎只调一次：之前写法失败后会再调一遍，等于每个引擎跑两次、超时翻倍
+        if let r = tencent(trimmed, from: from, to: to) {
+            if r.success { remember(key, r); return r }
             last = r
         }
-        if let r = youdao(trimmed, from: from, to: to), r.success {
-            remember(key, r)
-            return r
-        } else if let r = youdao(trimmed, from: from, to: to) {
+        if let r = youdao(trimmed, from: from, to: to) {
+            if r.success { remember(key, r); return r }
             last = r
         }
-        if let r = myMemory(trimmed, from: from, to: to), r.success {
-            remember(key, r)
-            return r
-        } else if let r = myMemory(trimmed, from: from, to: to) {
+        if let r = myMemory(trimmed, from: from, to: to) {
+            if r.success { remember(key, r); return r }
             last = r
         }
         return last
@@ -370,7 +365,7 @@ final class Translator {
 
     private func send(_ request: URLRequest) -> Data? {
         var req = request
-        req.timeoutInterval = 8
+        req.timeoutInterval = 3
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
 
