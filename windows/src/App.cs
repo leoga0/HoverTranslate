@@ -64,6 +64,8 @@ namespace HoverTranslate
         private bool _busy;
         private int _requestId;
         private DispatcherTimer _selTimer;
+        private DispatcherTimer _pendingWatch;
+        private int _pendingReq;
         private string _lastSelection;
         private bool _selProbeBusy;
         private bool _explainingSelection;
@@ -977,14 +979,21 @@ namespace HoverTranslate
             {
                 _card.CardAnchor = _cfg.CardAnchor;
                 _cardShownAt = DateTime.UtcNow;
-                _card.ShowPending(p.X, p.Y, manual ? "取词中…" : "取词中…");
+                // Tag 清掉：不清的话，「同一段文字不重复弹」那条规则会让新卡片停在「取词中…」
+                _card.Tag = null;
+                _card.ShowPending(p.X, p.Y, "取词中…");
             }
             catch (Exception ex) { AppConfig.Log("pending card: " + ex.Message); }
+
+            // 目标应用的 UIA 偶尔会卡住不返回，后台线程就一直等。
+            // 三秒还没结果就把「取词中」收掉，别让卡片一直挂着。
+            StartPendingWatch(req);
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 GrabResult g = null;
                 string winTitle = Native.WindowTitleAt(p.X, p.Y);
+                var sw = Stopwatch.StartNew();
 
                 // 浏览器等应用的可访问性树是惰性构建的：首次询问常返回容器或失败，
                 // 重试一次即可拿到真实文本节点。间隔压到 70ms，别让用户干等。
@@ -997,13 +1006,48 @@ namespace HoverTranslate
                     if (attempt == 0) Thread.Sleep(70);
                 }
 
+                sw.Stop();
+                if (sw.ElapsedMilliseconds > 700) AppConfig.Log("grab slow: " + sw.ElapsedMilliseconds + "ms");
+
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _busy = false;
+                    StopPendingWatch();
                     if (req != _requestId) return;
                     HandleGrab(g, p, manual, winTitle);
                 }));
             });
+        }
+
+        private void StartPendingWatch(int req)
+        {
+            _pendingReq = req;
+            if (_pendingWatch == null)
+            {
+                _pendingWatch = new DispatcherTimer(DispatcherPriority.Background);
+                _pendingWatch.Interval = TimeSpan.FromSeconds(4);
+                _pendingWatch.Tick += OnPendingWatchTimeout;
+            }
+            _pendingWatch.Stop();
+            _pendingWatch.Start();
+        }
+
+        private void StopPendingWatch()
+        {
+            if (_pendingWatch != null) _pendingWatch.Stop();
+        }
+
+        private void OnPendingWatchTimeout(object sender, EventArgs e)
+        {
+            _pendingWatch.Stop();
+            if (!_busy || _pendingReq != _requestId) return;
+
+            // 取词线程还卡在系统调用里，先把界面放开，别让整条链路僵住
+            _busy = false;
+            AppConfig.Log("grab timeout: 3 秒没取到文字，放弃本次");
+            _card.Tag = null;
+            _card.ShowMessage("这个位置取不到文字", "换个位置停一下，或选中文字后按 " + _cfg.HotkeyTranslate);
+            AutoHide(1600);
         }
 
         private void HandleGrab(GrabResult g, POINT p, bool manual, string winTitle)
@@ -1043,7 +1087,7 @@ namespace HoverTranslate
                 return;
             }
 
-            if (_card.IsVisible && _card.Tag as string == text) return;
+            if (_card.IsVisible && _card.HasResult && _card.Tag as string == text) return;
             _card.Tag = text;
             // 记下取词所在的文本块，卡片摆位时避开
             if (g != null && g.Found) _card.SetAvoidRect(g.Rect);
@@ -1052,6 +1096,9 @@ namespace HoverTranslate
             // 目标语言过滤：整段已经是目标语言时不打扰，直接不弹，顺手把旧卡片收掉
             if (!ShouldTranslateText(text, manual))
             {
+                // Tag 要清掉：否则下次停在同一个位置时，上面那行「同一段文字就不重复弹」会把卡片
+                // 卡在「取词中…」上不动
+                _card.Tag = null;
                 if (!manual) _card.HideCard(false);
                 return;
             }
